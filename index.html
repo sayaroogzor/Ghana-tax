@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Ghana Tax Compliance</title>
+<style>
+  body{font:14px/1.45 system-ui,sans-serif;margin:0;padding:16px;color:#1d2330;background:#fff}
+  h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:22px 0 8px}
+  nav button{border:0;background:none;padding:8px 12px;border-bottom:2px solid transparent;cursor:pointer;font:inherit}
+  nav button.on{border-color:#006b3f;font-weight:600}
+  nav{border-bottom:1px solid #ddd;margin:10px 0 14px}
+  label{display:inline-block;margin:0 14px 10px 0}
+  input,select{font:inherit;padding:5px;border:1px solid #bbb;border-radius:4px}
+  .btn{font:inherit;padding:6px 14px;border:1px solid #006b3f;background:#006b3f;color:#fff;border-radius:4px;cursor:pointer}
+  .btn.alt{background:#fff;color:#006b3f}
+  .wrap{overflow-x:auto}
+  table{border-collapse:collapse;min-width:320px;margin-bottom:8px}
+  th,td{border:1px solid #ddd;padding:5px 10px;text-align:left} td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+  tr.total td{font-weight:700;background:#f4f7f5}
+  .warn{background:#fff6d8;border:1px solid #e5c75a;padding:8px 12px;border-radius:4px;margin:10px 0}
+  .muted{color:#666;font-size:12px}
+  textarea{width:100%;height:120px}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>Ghana Tax Compliance</h1>
+<div class="muted">Working papers only. Nothing is filed with GRA or changed in your books. Rates checked 10 December 2026.</div>
+<nav>
+  <button class="on" data-tab="vat">VAT &amp; levies</button>
+  <button data-tab="wht">Withholding tax</button>
+  <button data-tab="paye">PAYE &amp; SSNIT</button>
+</nav>
+
+<section id="vat">
+  <label>Month <input type="month" id="period" min="2026-01"></label>
+  <label>Withholding VAT credits (GHS) <input type="number" id="whvat" value="0" min="0" step="0.01"></label>
+  <button class="btn" id="run">Prepare summary</button>
+  <div id="status" class="muted"></div>
+  <div id="result"></div>
+</section>
+
+<section id="wht" hidden>
+  <p class="muted">Payments to resident suppliers.</p>
+  <label>Type <select id="wtype"><option value="3">Goods (3%)</option><option value="5">Works (5%)</option><option value="7.5">Services (7.5%)</option></select></label>
+  <label>Amount before VAT and levies <input type="number" id="wamt" min="0" step="0.01"></label>
+  <label>Total contract value <input type="number" id="wcontract" min="0" step="0.01" placeholder="same as amount"></label>
+  <label><input type="checkbox" id="wagent"> We are a VAT withholding agent (7%)</label>
+  <div id="wout"></div>
+</section>
+
+<section id="paye" hidden>
+  <p class="muted">Resident employee, monthly. Bands apply from 1 September 2026. Bonus, overtime and Tier 3 are not covered.</p>
+  <label>Basic salary <input type="number" id="basic" min="0" step="0.01"></label>
+  <label>Taxable allowances <input type="number" id="allow" min="0" step="0.01" value="0"></label>
+  <label>Approved reliefs (monthly) <input type="number" id="relief" min="0" step="0.01" value="0"></label>
+  <div id="pout"></div>
+</section>
+
+<script>
+'use strict';
+/* ───────── Rates: edit here when the law changes ───────── */
+const RATES = {
+  VAT: 15, NHIL: 2.5, GETFUND: 2.5,
+  WHT_THRESHOLD: 2000, WHVAT: 7,
+  PAYE: [[588,0],[80,5],[100,10],[2900,17.5],[16000,25],[30332,30],[Infinity,35]],
+  SSNIT_EMPLOYEE: 5.5, SSNIT_EMPLOYER: 13, SSNIT_CAP: 69000
+};
+const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+const num = v => parseFloat(v) || 0;
+const money = n => n.toLocaleString('en-GH', {minimumFractionDigits:2, maximumFractionDigits:2});
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const $ = id => document.getElementById(id);
+
+/* ───────── Manager bridge (read-only: GET requests only) ───────── */
+let seq = 0;
+function api(path) {
+  return new Promise((resolve, reject) => {
+    const requestId = 'gh-' + Date.now() + '-' + (++seq);
+    const timer = setTimeout(() => { removeEventListener('message', on); reject(new Error('No reply from Manager for ' + path)); }, 30000);
+    function on(e) {
+      if (e.source !== parent || e.data?.requestId !== requestId || !e.data.type?.endsWith('-response')) return;
+      clearTimeout(timer); removeEventListener('message', on); resolve(e.data.body);
+    }
+    addEventListener('message', on);
+    parent.postMessage({type:'api-request', method:'GET', path, requestId}, '*');
+  });
+}
+async function all(name) {
+  const out = [], size = 200;
+  for (let skip = 0; ; skip += size) {
+    const res = await api(`/api4/${name}-batch?Skip=${skip}&PageSize=${size}`);
+    if (!res || !Array.isArray(res.items)) throw new Error(`Could not read ${name}. Check the extension's access.`);
+    out.push(...res.items.map(x => x.item ? {key:x.key, ...x.item} : x));
+    if (res.items.length < size) return out;
+  }
+}
+
+/* ───────── Tax engine ───────── */
+// Works out what share of a tax code is VAT, NHIL and GETFund.
+function classify(tc) {
+  const name = tc.name || tc.label || 'Unnamed code';
+  if (tc.taxRate === 0) return {name, kind: /exempt/i.test(name) ? 'exempt' : 'zero'};
+  if (tc.taxRate === 1) return {name, kind:'unknown'};
+  if (tc.type === 1) {
+    const parts = {VAT:0, NHIL:0, GETFUND:0};
+    for (const c of tc.components || []) {
+      const n = (c.name || '').toUpperCase().replace(/[^A-Z]/g, '');
+      const k = n.includes('NHIL') || n.includes('HEALTH') ? 'NHIL' : n.includes('GETF') ? 'GETFUND' : n.includes('VAT') ? 'VAT' : null;
+      if (!k) return {name, kind:'unknown'};
+      parts[k] += num(c.componentRate);
+    }
+    const ok = ['VAT','NHIL','GETFUND'].every(k => parts[k] === RATES[k]);
+    return ok ? {name, kind:'standard', parts} : {name, kind:'unknown'};
+  }
+  const rate = num(tc.rate);
+  if (rate === 20) return {name, kind:'standard', parts:{VAT:15, NHIL:2.5, GETFUND:2.5}};
+  if (rate === 0) return {name, kind: /exempt/i.test(name) ? 'exempt' : 'zero'};
+  return {name, kind:'unknown'};
+}
+
+function lineAmount(line, doc) {
+  const qty = line.qty == null || line.qty === '' ? 1 : num(line.qty);
+  const price = num(line.salesUnitPrice ?? line.purchaseUnitPrice ?? line.unitPrice);
+  let amt = price && qty ? qty * price : num(line.amount);
+  if (doc.discount) amt = (doc.discountType || 0) === 0 ? amt * (1 - num(line.discountPercentage) / 100) : amt - num(line.discountAmount);
+  return amt;
+}
+
+function emptyBox() { return {standard:0, zero:0, exempt:0, VAT:0, NHIL:0, GETFUND:0}; }
+
+// sources: [{type, side:'out'|'in', sign:1|-1, docs, partyField, parties}]
+function summarise(period, sources, codes) {
+  const out = emptyBox(), inp = emptyBox(), rows = [], issues = {};
+  const flag = (msg, ref) => (issues[msg] ||= new Set()).add(ref);
+  for (const s of sources) for (const d of s.docs) {
+    const date = String(d.issueDate || d.date || '').slice(0, 10);
+    if (!date.startsWith(period)) continue;
+    const ref = `${s.type} ${d.reference || date}`;
+    let fx = 1;
+    if (s.parties && s.parties.get(d[s.partyField])) {         // foreign-currency document
+      const x = num(d.exchangeRate);
+      if (!x) { flag('Foreign-currency documents with no rate on them were LEFT OUT', ref); continue; }
+      fx = d.exchangeRateIsInverse ? 1 / x : x;
+    }
+    for (const line of d.lines || []) {
+      const gross = lineAmount(line, d);
+      if (!line.taxCode) {
+        if (s.side === 'out' && gross && !line.accountsReceivableCustomer && !line.accountsReceivableSalesInvoice) flag('Sales or receipt lines with no tax code were LEFT OUT (check they are not taxable supplies)', ref);
+        continue;
+      }
+      const c = codes.get(line.taxCode);
+      if (!c || c.kind === 'unknown') { flag(`Lines using an unrecognised tax code (${c ? c.name : 'deleted code'}) were LEFT OUT`, ref); continue; }
+      if (!gross) { flag('Taxed lines with a zero or unreadable amount', ref); continue; }
+      const total = c.kind === 'standard' ? c.parts.VAT + c.parts.NHIL + c.parts.GETFUND : 0;
+      const base = r2((d.amountsIncludeTax ? gross / (1 + total / 100) : gross) * fx) * s.sign;
+      const box = s.side === 'out' ? out : inp;
+      const tax = {VAT:0, NHIL:0, GETFUND:0};
+      if (c.kind === 'standard') for (const k in tax) tax[k] = r2(base * c.parts[k] / 100);
+      box[c.kind] = r2(box[c.kind] + base);
+      for (const k in tax) box[k] = r2(box[k] + tax[k]);
+      rows.push({date, type:s.type, ref:d.reference || '', side:s.side === 'out' ? 'Sale' : 'Purchase', code:c.name, base, ...tax});
+    }
+  }
+  rows.sort((a, b) => a.date.localeCompare(b.date));
+  return {out, inp, rows, issues};
+}
+
+function dueDate(period) {               // last weekday of the following month
+  const [y, m] = period.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m + 1, 0));
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
+  return d.toLocaleDateString('en-GB', {day:'numeric', month:'long', year:'numeric', timeZone:'UTC'});
+}
+
+function paye(basic, allow, relief) {
+  const ssnit = r2(Math.min(basic, RATES.SSNIT_CAP) * RATES.SSNIT_EMPLOYEE / 100);
+  const employer = r2(Math.min(basic, RATES.SSNIT_CAP) * RATES.SSNIT_EMPLOYER / 100);
+  const chargeable = Math.max(0, r2(basic + allow - ssnit - relief));
+  let left = chargeable, tax = 0;
+  for (const [width, rate] of RATES.PAYE) {
+    const slice = Math.min(left, width);
+    tax += slice * rate / 100; left -= slice;
+    if (left <= 0) break;
+  }
+  tax = r2(tax);
+  return {ssnit, employer, chargeable, tax, net: r2(basic + allow - ssnit - tax)};
+}
+
+function wht(rate, amount, contract, agent) {
+  const applies = contract > RATES.WHT_THRESHOLD;
+  const income = applies ? r2(amount * rate / 100) : 0;
+  const vat = agent ? r2(amount * RATES.WHVAT / 100) : 0;
+  return {applies, income, vat};
+}
+
+/* ───────── Screen ───────── */
+const table = (head, rows) => `<div class="wrap"><table><tr>${head.map((h, i) => `<th class="${i ? 'n' : ''}">${h}</th>`).join('')}</tr>${rows.map(r =>
+  `<tr class="${r.total ? 'total' : ''}">${r.c.map((v, i) => `<td class="${i ? 'n' : ''}">${typeof v === 'number' ? money(v) : esc(v)}</td>`).join('')}</tr>`).join('')}</table></div>`;
+
+let csv = '';
+async function run() {
+  const period = $('period').value;
+  if (!period || period < '2026-01') { $('status').textContent = 'Choose a month from January 2026 onwards (the current VAT Act).'; return; }
+  $('run').disabled = true; $('result').innerHTML = ''; $('status').textContent = 'Reading your books…';
+  try {
+    const names = ['tax-code','sales-invoice','purchase-invoice','credit-note','debit-note','receipt','payment','customer','supplier','bank-or-cash-account','journal-entry'];
+    const data = {};
+    for (const n of names) data[n] = await all(n);
+    const codes = new Map(data['tax-code'].map(t => [t.key, classify(t)]));
+    const foreign = list => new Map(list.map(p => [p.key, !!p.currency]));
+    const cust = foreign(data.customer), supp = foreign(data.supplier), bank = foreign(data['bank-or-cash-account']);
+    const src = (type, key, side, sign, partyField, parties) => ({type, side, sign, docs:data[key], partyField, parties});
+    const res = summarise(period, [
+      src('Sales invoice','sales-invoice','out',1,'customer',cust),
+      src('Credit note','credit-note','out',-1,'customer',cust),
+      src('Receipt','receipt','out',1,'receivedIn',bank),
+      src('Purchase invoice','purchase-invoice','in',1,'supplier',supp),
+      src('Debit note','debit-note','in',-1,'supplier',supp),
+      src('Payment','payment','in',1,'paidFrom',bank)
+    ], codes);
+    const journals = data['journal-entry'].filter(j => String(j.date || '').startsWith(period) && (j.lines || []).some(l => l.taxCode));
+    if (journals.length) res.issues['Journal entries with tax codes are NOT included (review by hand)'] = new Set(journals.map(j => j.reference || j.date));
+    render(period, res);
+    $('status').textContent = '';
+  } catch (e) {
+    $('status').textContent = e.message;
+  } finally { $('run').disabled = false; }
+}
+
+function render(period, {out, inp, rows, issues}) {
+  const keys = [['VAT','VAT 15%'], ['NHIL','NHIL 2.5%'], ['GETFUND','GETFund 2.5%']];
+  const sum = b => r2(b.VAT + b.NHIL + b.GETFUND);
+  const credit = num($('whvat').value);
+  const net = r2(sum(out) - sum(inp) - credit);
+  const warnings = Object.entries(issues).map(([m, s]) => `<div class="warn"><b>${esc(m)}:</b> ${esc([...s].slice(0, 8).join(', '))}${s.size > 8 ? ` and ${s.size - 8} more` : ''}</div>`).join('');
+  $('result').innerHTML = warnings +
+    `<h2>Return summary for ${esc(period)}</h2><p>File and pay by <b>${dueDate(period)}</b> (check for public holidays).</p>` +
+    table(['Value before tax (GHS)','Sales','Purchases'], [
+      {c:['Standard rated', out.standard, inp.standard]},
+      {c:['Zero rated', out.zero, inp.zero]},
+      {c:['Exempt', out.exempt, inp.exempt]}]) +
+    table(['Tax (GHS)','Output','Input','Difference'], [
+      ...keys.map(([k, l]) => ({c:[l, out[k], inp[k], r2(out[k] - inp[k])]})),
+      {total:true, c:['Total', sum(out), sum(inp), r2(sum(out) - sum(inp))]}]) +
+    table(['Position','GHS'], [
+      {c:['Less withholding VAT credits', credit]},
+      {total:true, c:[net >= 0 ? 'Payable to GRA' : 'Credit carried forward', Math.abs(net)]}]) +
+    `<p class="muted">Input tax assumes every purchase is deductible. Remove non-deductible items, and apportion if you make exempt supplies. Imports and imported services need a separate check.</p>` +
+    `<h2>Transactions (${rows.length})</h2>` +
+    (rows.length ? `<button class="btn alt" id="copy">Copy as CSV</button><div id="csvbox"></div><div class="wrap"><table><tr>${['Date','Type','Ref','Code','Value','VAT','NHIL','GETFund'].map(h => `<th>${h}</th>`).join('')}</tr>${rows.map(r =>
+      `<tr><td>${r.date}</td><td>${r.type}</td><td>${esc(r.ref)}</td><td>${esc(r.code)}</td>${[r.base, r.VAT, r.NHIL, r.GETFUND].map(n => `<td class="n">${money(n)}</td>`).join('')}</tr>`).join('')}</table></div>` : '<p>No taxed transactions found for this month.</p>');
+  const cell = v => { let s = String(v ?? ''); if (typeof v !== 'number' && /^[=+\-@]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+  csv = [['Date','Type','Reference','Side','Tax code','Value','VAT','NHIL','GETFund'], ...rows.map(r => [r.date, r.type, r.ref, r.side, r.code, r.base, r.VAT, r.NHIL, r.GETFUND])].map(r => r.map(cell).join(',')).join('\n');
+  const btn = $('copy');
+  if (btn) btn.onclick = async () => {
+    try { await navigator.clipboard.writeText(csv); btn.textContent = 'Copied'; }
+    catch { $('csvbox').innerHTML = '<p>Select all and copy:</p><textarea></textarea>'; const t = $('csvbox').querySelector('textarea'); t.value = csv; t.select(); }
+  };
+}
+
+function showWht() {
+  const amount = num($('wamt').value);
+  if (!amount) { $('wout').innerHTML = ''; return; }
+  const w = wht(num($('wtype').value), amount, num($('wcontract').value) || amount, $('wagent').checked);
+  $('wout').innerHTML = table(['Item','GHS'], [{c:['Income tax to withhold', w.income]}, {c:['VAT to withhold', w.vat]}, {total:true, c:['Total to withhold', r2(w.income + w.vat)]}]) +
+    `<p class="muted">${w.applies ? '' : 'No income tax withheld: contract value is not above GHS 2,000. '}Pay the supplier their invoice total less this amount. File and pay by the 15th of the following month. Check whether the supplier is exempt.</p>`;
+}
+function showPaye() {
+  const basic = num($('basic').value);
+  if (!basic) { $('pout').innerHTML = ''; return; }
+  const p = paye(basic, num($('allow').value), num($('relief').value));
+  $('pout').innerHTML = table(['Item','GHS'], [
+    {c:['SSNIT employee 5.5% of basic', p.ssnit]}, {c:['Chargeable income', p.chargeable]}, {c:['PAYE', p.tax]},
+    {total:true, c:['Net pay', p.net]}, {c:['SSNIT employer 13% (extra cost)', p.employer]}]);
+}
+
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
+  document.querySelectorAll('section').forEach(s => s.hidden = s.id !== b.dataset.tab);
+});
+const prev = new Date(); prev.setDate(0);
+$('period').value = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, '0')}`;
+$('run').onclick = run;
+$('wht').addEventListener('input', showWht);
+$('paye').addEventListener('input', showPaye);
+</script>
+</body>
+</html>
